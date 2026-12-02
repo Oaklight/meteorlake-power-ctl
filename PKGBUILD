@@ -2,12 +2,13 @@
 pkgname=mtl-power-ctl
 pkgver=0.5.0
 pkgrel=1
-pkgdesc="Power profile manager for Intel Meteor Lake laptops (TLP + LPMD + SMT + P-core parking)"
+pkgdesc="Power profile manager for Intel Meteor Lake laptops (PPD/TLP + LPMD + SMT + P-core parking)"
 arch=('any')
 url="https://github.com/oaklight/meteorlake-power-ctl"
 license=('MIT')
-depends=('python>=3.10' 'tlp' 'libnotify' 'upower')
+depends=('python>=3.10' 'power-profiles-daemon' 'libnotify' 'upower')
 optdepends=(
+	'tlp: TLP backend'
 	'intel-lpmd: Low Power Mode Daemon for LP E-core scheduling'
 	'niri: display refresh rate switching via IPC'
 )

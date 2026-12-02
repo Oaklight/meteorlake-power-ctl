@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """power-ctl — Unified power profile manager for Intel Meteor Lake laptops.
 
-Atomically switches TLP profile, SMT, intel-lpmd thresholds, P-core parking,
+Atomically switches PPD or TLP profile, SMT, intel-lpmd thresholds, P-core parking,
 and display refresh rate across three power profiles.
 
 Usage:
     power-ctl toggle              # Cycle: performance → balanced → power-saver → ...
     power-ctl toggle <profile>    # Set a specific profile directly
     power-ctl status              # Show current profile, SMT, battery, display
-    power-ctl install             # Deploy TLP config and create symlink
+    power-ctl install             # Deploy config and create symlink
 """
 
 from __future__ import annotations
@@ -19,8 +19,10 @@ import argparse
 import logging
 import os
 import pwd
+import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -60,6 +62,7 @@ class Profile:
 
     name: str
     tlp_cmd: str  # tlp subcommand to activate this profile
+    ppd_profile: str  # power-profiles-daemon profile name
     smt: bool
     lpmd: LpmdParams
     park_pcores: int  # number of P-cores to park (0 = all online)
@@ -77,6 +80,7 @@ PROFILES: dict[str, Profile] = {
     "performance": Profile(
         name="performance",
         tlp_cmd="ac",
+        ppd_profile="performance",
         smt=True,
         park_pcores=0,
         park_ecores=0,
@@ -88,6 +92,7 @@ PROFILES: dict[str, Profile] = {
     "balanced": Profile(
         name="balanced",
         tlp_cmd="bat",
+        ppd_profile="balanced",
         smt=False,
         park_pcores=0,
         park_ecores=0,
@@ -99,6 +104,7 @@ PROFILES: dict[str, Profile] = {
     "power-saver": Profile(
         name="power-saver",
         tlp_cmd="power-saver",
+        ppd_profile="power-saver",
         smt=False,
         park_pcores=5,
         park_ecores=4,
@@ -110,6 +116,7 @@ PROFILES: dict[str, Profile] = {
     "boost": Profile(
         name="boost",
         tlp_cmd="ac",
+        ppd_profile="performance",
         smt=True,
         park_pcores=0,
         park_ecores=0,
@@ -209,28 +216,49 @@ def is_ac_online() -> bool:
     return False
 
 
-def get_current_tlp_profile() -> str:
-    """Get current power-ctl profile name.
+def detect_power_backend() -> str:
+    """Return the active power backend: 'ppd', 'tlp', or 'none'.
 
-    TLP can't distinguish boost from performance (both use AC params),
-    so we check platform_profile to detect boost mode.
+    PPD wins when its CLI can reach the daemon. TLP is the fallback.
     """
-    result = run(["tlp-stat", "-s"], check=False)
-    tlp_name = "unknown"
-    for line in result.stdout.splitlines():
-        if "TLP profile" in line:
-            value = line.split("=", 1)[1].strip()
-            tlp_name = value.split("/")[0].strip()
-            break
+    if shutil.which("powerprofilesctl"):
+        for attempt in range(3):
+            result = run(["powerprofilesctl", "get"], check=False)
+            if result.returncode == 0:
+                return "ppd"
+            if attempt < 2:
+                time.sleep(0.3)
+    if shutil.which("tlp-stat"):
+        result = run(["tlp-stat", "-s"], check=False)
+        if result.returncode == 0:
+            return "tlp"
+    return "none"
 
-    # Detect boost: TLP says "performance" but platform_profile is "performance"
-    # (normal performance profile sets platform_profile to "balanced")
-    if tlp_name == "performance":
+
+def get_current_profile() -> str:
+    """Get current power-ctl profile name from the active backend.
+
+    Neither backend can distinguish boost from performance, so check
+    platform_profile to detect boost mode.
+    """
+    backend = detect_power_backend()
+    name = "unknown"
+    if backend == "ppd":
+        result = run(["powerprofilesctl", "get"], check=False)
+        name = result.stdout.strip().lower()
+    elif backend == "tlp":
+        result = run(["tlp-stat", "-s"], check=False)
+        for line in result.stdout.splitlines():
+            if "TLP profile" in line:
+                name = line.split("=", 1)[1].strip().split("/")[0].strip()
+                break
+
+    if name == "performance":
         pp = _read("/sys/firmware/acpi/platform_profile")
         if pp == "performance":
             return "boost"
 
-    return tlp_name
+    return name
 
 
 def notify(title: str, message: str, icon: str = "") -> None:
@@ -277,10 +305,20 @@ def notify(title: str, message: str, icon: str = "") -> None:
 # ---------------------------------------------------------------------------
 
 
-def apply_tlp(profile: Profile) -> None:
-    """Switch TLP to the given profile."""
-    run(["tlp", profile.tlp_cmd], check=False)
-    logger.info("TLP switched to %s (tlp %s)", profile.name, profile.tlp_cmd)
+def apply_power_backend(profile: Profile, backend: str) -> None:
+    """Switch the active power backend to the given profile."""
+    if backend == "ppd":
+        run(["powerprofilesctl", "set", profile.ppd_profile], check=False)
+        logger.info(
+            "PPD switched to %s (powerprofilesctl set %s)",
+            profile.name,
+            profile.ppd_profile,
+        )
+    elif backend == "tlp":
+        run(["tlp", profile.tlp_cmd], check=False)
+        logger.info("TLP switched to %s (tlp %s)", profile.name, profile.tlp_cmd)
+    else:
+        logger.warning("No power backend detected; skipping backend switch")
 
 
 def apply_smt(profile: Profile) -> None:
@@ -586,11 +624,12 @@ def _repin_xe_irq() -> None:
 
 def apply_profile(profile: Profile, *, notify_user: bool = True) -> None:
     """Apply all aspects of a power profile."""
+    backend = detect_power_backend()
     # Parking unparks all + enables SMT first, then parks selected cores
     apply_parking(profile)
     # SMT off after parking (so parked sibling threads also go offline)
     apply_smt(profile)
-    apply_tlp(profile)
+    apply_power_backend(profile, backend)
     # Apply overrides after TLP (for modes TLP can't express)
     if profile.platform_override:
         pp = Path("/sys/firmware/acpi/platform_profile")
@@ -641,7 +680,7 @@ def cmd_toggle(target: str | None = None) -> None:
         apply_profile(PROFILES[target])
         return
 
-    current = get_current_tlp_profile()
+    current = get_current_profile()
     on_ac = is_ac_online()
     cycle = CYCLE_ORDER if on_ac else [p for p in CYCLE_ORDER if not _requires_ac(p)]
     try:
@@ -662,7 +701,7 @@ def cmd_on_ac() -> None:
     """
     if not is_ac_online():
         return
-    current = get_current_tlp_profile()
+    current = get_current_profile()
     if current not in ("balanced", "power-saver"):
         logger.info("Keeping manual profile %s on AC plug", current)
         return
@@ -686,7 +725,7 @@ def cmd_on_battery() -> None:
     """
     if is_ac_online():
         return
-    current = get_current_tlp_profile()
+    current = get_current_profile()
     if current in ("performance", "boost"):
         apply_profile(PROFILES["balanced"])
     else:
@@ -695,8 +734,9 @@ def cmd_on_battery() -> None:
 
 def cmd_status() -> None:
     """Show current power state with color formatting."""
-    current = get_current_tlp_profile()
+    current = get_current_profile()
     ac = is_ac_online()
+    backend = detect_power_backend()
 
     profile_colors = {
         "boost": 31,
@@ -716,14 +756,15 @@ def cmd_status() -> None:
     # Battery
     bat_pct = bat_rate = bat_status = "?"
     for bat_dir in Path("/sys/class/power_supply").iterdir():
-        if (bat_dir / "type").is_file():
-            if (bat_dir / "type").read_text().strip() == "Battery":
-                bat_pct = _read(str(bat_dir / "capacity"))
-                bat_status = _read(str(bat_dir / "status"))
-                power_now = bat_dir / "power_now"
-                if power_now.is_file():
-                    bat_rate = f"{int(power_now.read_text().strip()) / 1_000_000:.1f}W"
-                break
+        if (bat_dir / "type").is_file() and (
+            (bat_dir / "type").read_text().strip() == "Battery"
+        ):
+            bat_pct = _read(str(bat_dir / "capacity"))
+            bat_status = _read(str(bat_dir / "status"))
+            power_now = bat_dir / "power_now"
+            if power_now.is_file():
+                bat_rate = f"{int(power_now.read_text().strip()) / 1_000_000:.1f}W"
+            break
 
     # Time to empty/full
     bat_time = ""
@@ -784,6 +825,7 @@ def cmd_status() -> None:
         label = "remaining" if bat_status == "Discharging" else "to full"
         print(f"             {bat_time} {label}")
     print(f"  AC switch: {auto}")
+    print(f"  Backend:  {backend}")
     print()
 
     print(f"  Platform:  {platform}")
@@ -806,10 +848,17 @@ def cmd_install() -> None:
     udev_dir = Path("/etc/udev/rules.d")
     systemd_dir = Path("/etc/systemd/system")
 
-    # TLP config
-    if TLP_CONF_SRC.is_file():
+    # Backend-specific config
+    backend = detect_power_backend()
+    if backend == "tlp" and TLP_CONF_SRC.is_file():
         shutil.copy2(TLP_CONF_SRC, TLP_CONF_DEST)
         print(f"  ✓ {TLP_CONF_DEST}")
+    elif backend == "ppd":
+        run(
+            ["systemctl", "enable", "--now", "power-profiles-daemon.service"],
+            check=False,
+        )
+        print("  ✓ power-profiles-daemon enabled")
 
     # User config — never overwrite existing settings
     conf_src = SCRIPT_PATH.parent / "config" / "power-ctl.conf"
@@ -864,7 +913,6 @@ def cmd_install() -> None:
 
     run(["systemctl", "daemon-reload"])
     run(["udevadm", "control", "--reload-rules"])
-    run(["tlp", "start"], check=False)
 
     print("\nInstallation complete.")
     print("  Toggle profiles:  sudo power-ctl toggle [profile]")
@@ -907,7 +955,9 @@ def main() -> None:
     sub.add_parser("on-ac", help="Hook: AC plugged in", parents=[common])
     sub.add_parser("on-battery", help="Hook: AC unplugged", parents=[common])
     sub.add_parser(
-        "install", help="Deploy TLP config, symlink, and udev hooks", parents=[common]
+        "install",
+        help="Deploy backend config, symlink, and udev hooks",
+        parents=[common],
     )
 
     args = parser.parse_args()
